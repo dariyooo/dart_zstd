@@ -1,3 +1,7 @@
+## 0.1.4+zstd.1.6.0
+
+- Bump bundled libzstd to 1.6.0.
+
 # Changelog
 
 ## 0.1.3+zstd.1.5.7

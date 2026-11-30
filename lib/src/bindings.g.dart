@@ -107,6 +107,24 @@ external int ZSTD_findFrameCompressedSize(
   int srcSize,
 );
 
+/// ! ZSTD_getFrameHeader() : Requires v1.6.0+
+/// decode Frame Header into `zfhPtr`, or requires larger `srcSize`.
+/// @return : 0 => header is complete, `zfhPtr` is correctly filled,
+/// >0 => `srcSize` is too small, @return value is the wanted `srcSize` amount, `zfhPtr` is not filled,
+/// or an error code, which can be tested using ZSTD_isError()
+@ffi.Native<
+  ffi.Size Function(
+    ffi.Pointer<ZSTD_FrameHeader>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Size,
+  )
+>()
+external int ZSTD_getFrameHeader(
+  ffi.Pointer<ZSTD_FrameHeader> zfhPtr,
+  ffi.Pointer<ffi.Void> src,
+  int srcSize,
+);
+
 @ffi.Native<ffi.Size Function(ffi.Size)>()
 external int ZSTD_compressBound(int srcSize);
 
@@ -178,6 +196,9 @@ external int ZSTD_freeDCtx(ffi.Pointer<ZSTD_DCtx> dctx);
 /// Same as ZSTD_decompress(),
 /// requires an allocated ZSTD_DCtx.
 /// Compatible with sticky parameters (see below).
+/// The streaming session of @dctx is reset first, as with
+/// ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only).
+/// See ZSTD_DCtx_refPrefix() for the effect on a referenced prefix.
 @ffi.Native<
   ffi.Size Function(
     ffi.Pointer<ZSTD_DCtx>,
@@ -259,6 +280,7 @@ external int ZSTD_CCtx_setPledgedSrcSize(
 /// - The session : will stop compressing current frame, and make CCtx ready to start a new one.
 /// Useful after an error, or to interrupt any ongoing compression.
 /// Any internal data not yet flushed is cancelled.
+/// With nbWorkers >= 1, it waits for the jobs already started to complete.
 /// Compression parameters and dictionary remain unchanged.
 /// They will be used to compress next frame.
 /// Resetting session never fails.
@@ -341,7 +363,11 @@ int ZSTD_DCtx_setParameter(
 /// ! ZSTD_DCtx_reset() :
 /// Return a DCtx to clean state.
 /// Session and parameters can be reset jointly or separately.
-/// Parameters can only be reset when no active frame is being decompressed.
+/// ZSTD_reset_parameters can only be used when no frame is being decompressed;
+/// otherwise it returns ZSTD_error_stage_wrong without resetting the parameters.
+/// ZSTD_reset_session_and_parameters also abandons any active frame.
+/// A successful parameter reset discards any referenced prefix or dictionary.
+/// See ZSTD_DCtx_refPrefix() for the effect of a session-only reset on a prefix.
 /// @return : 0, or an error code, which can be tested with ZSTD_isError()
 @ffi.Native<ffi.Size Function(ffi.Pointer<ZSTD_DCtx>, ffi.UnsignedInt)>(
   symbol: 'ZSTD_DCtx_reset',
@@ -511,8 +537,11 @@ external int ZSTD_initDStream(ffi.Pointer<ZSTD_DStream> zds);
 /// Note: when an operation returns with an error code, the @zds state may be left in undefined state.
 /// It's UB to invoke `ZSTD_decompressStream()` on such a state.
 /// In order to re-use such a state, it must be first reset,
-/// which can be done explicitly (`ZSTD_DCtx_reset()`),
-/// or is implied for operations starting some new decompression job (`ZSTD_initDStream`, `ZSTD_decompressDCtx()`, `ZSTD_decompress_usingDict()`)
+/// which can be done explicitly (`ZSTD_DCtx_reset(zds, ZSTD_reset_session_only)`),
+/// or is implied for operations starting some new decompression job
+/// (`ZSTD_initDStream()`, `ZSTD_decompressDCtx()`, `ZSTD_decompress_usingDict()`, `ZSTD_decompress_usingDDict()`).
+/// The single-shot functions also leave the session clean:
+/// streaming can start a new frame afterwards without an explicit reset.
 @ffi.Native<
   ffi.Size Function(
     ffi.Pointer<ZSTD_DStream>,
@@ -570,6 +599,8 @@ external int ZSTD_compress_usingDict(
 /// Note : This function loads the dictionary, resulting in significant startup delay.
 /// It's intended for a dictionary used only once.
 /// Note : When `dict == NULL || dictSize < 8` no dictionary is used.
+/// Note : The streaming session of @dctx is reset first, as with
+/// ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only).
 @ffi.Native<
   ffi.Size Function(
     ffi.Pointer<ZSTD_DCtx>,
@@ -651,6 +682,17 @@ external ffi.Pointer<ZSTD_DDict> ZSTD_createDDict(
   int dictSize,
 );
 
+/// ! ZSTD_createDDict_byReference() : Requires v1.6.0+
+/// Create a digested dictionary, ready to start decompression operation without startup delay.
+/// Dictionary content is referenced, and therefore stays in dictBuffer.
+/// It is important that dictBuffer outlives DDict,
+/// it must remain read accessible throughout the lifetime of DDict
+@ffi.Native<ffi.Pointer<ZSTD_DDict> Function(ffi.Pointer<ffi.Void>, ffi.Size)>()
+external ffi.Pointer<ZSTD_DDict> ZSTD_createDDict_byReference(
+  ffi.Pointer<ffi.Void> dictBuffer,
+  int dictSize,
+);
+
 /// ! ZSTD_freeDDict() :
 /// Function frees memory allocated with ZSTD_createDDict()
 /// If a NULL pointer is passed, no operation is performed.
@@ -660,6 +702,9 @@ external int ZSTD_freeDDict(ffi.Pointer<ZSTD_DDict> ddict);
 /// ! ZSTD_decompress_usingDDict() :
 /// Decompression using a digested Dictionary.
 /// Recommended when same dictionary is used multiple times.
+/// Uses the supplied DDict, regardless of dictionaries referenced in dctx.
+/// The streaming session of @dctx is reset first, as with
+/// ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only).
 @ffi.Native<
   ffi.Size Function(
     ffi.Pointer<ZSTD_DCtx>,
@@ -743,6 +788,41 @@ external int ZSTD_CCtx_loadDictionary(
   int dictSize,
 );
 
+/// ! ZSTD_CCtx_loadDictionary_advanced() : Requires v1.6.0+
+/// Same as ZSTD_CCtx_loadDictionary(), but gives finer control over
+/// how to load the dictionary (by copy ? by reference ?)
+/// and how to interpret it (automatic ? force raw mode ? full mode only ?)
+@ffi.Native<
+  ffi.Size Function(
+    ffi.Pointer<ZSTD_CCtx>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Size,
+    ffi.UnsignedInt,
+    ffi.UnsignedInt,
+  )
+>(symbol: 'ZSTD_CCtx_loadDictionary_advanced')
+external int _ZSTD_CCtx_loadDictionary_advanced(
+  ffi.Pointer<ZSTD_CCtx> cctx,
+  ffi.Pointer<ffi.Void> dict,
+  int dictSize,
+  int dictLoadMethod,
+  int dictContentType,
+);
+
+int ZSTD_CCtx_loadDictionary_advanced(
+  ffi.Pointer<ZSTD_CCtx> cctx,
+  ffi.Pointer<ffi.Void> dict,
+  int dictSize,
+  ZSTD_dictLoadMethod_e dictLoadMethod,
+  ZSTD_dictContentType_e dictContentType,
+) => _ZSTD_CCtx_loadDictionary_advanced(
+  cctx,
+  dict,
+  dictSize,
+  dictLoadMethod.value,
+  dictContentType.value,
+);
+
 /// ! ZSTD_CCtx_refCDict() : Requires v1.4.0+
 /// Reference a prepared dictionary, to be used for all future compressed frames.
 /// Note that compression parameters are enforced from within CDict,
@@ -798,6 +878,8 @@ external int ZSTD_CCtx_refPrefix(
 /// @result : 0, or an error code (which can be tested with ZSTD_isError()).
 /// Special : Adding a NULL (or 0-size) dictionary invalidates any previous dictionary,
 /// meaning "return to no-dictionary mode".
+/// Loading any dictionary also discards the multiple-DDict reference table,
+/// without disabling ZSTD_d_refMultipleDDicts.
 /// Note 1 : Loading a dictionary involves building tables,
 /// which has a non-negligible impact on CPU usage and latency.
 /// It's recommended to "load once, use many times", to amortize the cost
@@ -814,15 +896,58 @@ external int ZSTD_DCtx_loadDictionary(
   int dictSize,
 );
 
+/// ! ZSTD_DCtx_loadDictionary_advanced() : Requires v1.6.0+
+/// Same as ZSTD_DCtx_loadDictionary(),
+/// but gives direct control over
+/// how to load the dictionary (by copy ? by reference ?)
+/// and how to interpret it (automatic ? force raw mode ? full mode only ?).
+@ffi.Native<
+  ffi.Size Function(
+    ffi.Pointer<ZSTD_DCtx>,
+    ffi.Pointer<ffi.Void>,
+    ffi.Size,
+    ffi.UnsignedInt,
+    ffi.UnsignedInt,
+  )
+>(symbol: 'ZSTD_DCtx_loadDictionary_advanced')
+external int _ZSTD_DCtx_loadDictionary_advanced(
+  ffi.Pointer<ZSTD_DCtx> dctx,
+  ffi.Pointer<ffi.Void> dict,
+  int dictSize,
+  int dictLoadMethod,
+  int dictContentType,
+);
+
+int ZSTD_DCtx_loadDictionary_advanced(
+  ffi.Pointer<ZSTD_DCtx> dctx,
+  ffi.Pointer<ffi.Void> dict,
+  int dictSize,
+  ZSTD_dictLoadMethod_e dictLoadMethod,
+  ZSTD_dictContentType_e dictContentType,
+) => _ZSTD_DCtx_loadDictionary_advanced(
+  dctx,
+  dict,
+  dictSize,
+  dictLoadMethod.value,
+  dictContentType.value,
+);
+
 /// ! ZSTD_DCtx_refDDict() : Requires v1.4.0+
 /// Reference a prepared dictionary, to be used to decompress next frames.
-/// The dictionary remains active for decompression of future frames using same DCtx.
+/// In single-DDict mode, the dictionary remains active for decompression of
+/// future frames using the same DCtx.
 ///
 /// If called with ZSTD_d_refMultipleDDicts enabled, repeated calls of this function
 /// will store the DDict references in a table, and the DDict used for decompression
 /// will be determined at decompression time, as per the dict ID in the frame.
-/// The memory for the table is allocated on the first call to refDDict, and can be
-/// freed with ZSTD_freeDCtx().
+/// The memory for the table is allocated on the first call to refDDict.
+/// The table is freed by ZSTD_DCtx_refDDict(dctx, NULL), by ZSTD_DCtx_reset()
+/// with ZSTD_reset_parameters or ZSTD_reset_session_and_parameters, by any
+/// ZSTD_DCtx_loadDictionary() or ZSTD_DCtx_refPrefix() call, by disabling
+/// multiple-DDict mode, and by ZSTD_freeDCtx().
+/// Disabling multiple-DDict mode releases all dictionary references from the set;
+/// no dictionary from the set is retained for subsequent decompression.
+/// Referencing a DDict invalidates any previously loaded dictionary or prefix.
 ///
 /// If called with ZSTD_d_refMultipleDDicts disabled (the default), only one dictionary
 /// will be managed, and referencing a dictionary effectively "discards" any previous one.
@@ -839,18 +964,40 @@ external int ZSTD_DCtx_refDDict(
 );
 
 /// ! ZSTD_DCtx_refPrefix() : Requires v1.4.0+
-/// Reference a prefix (single-usage dictionary) to decompress next frame.
+/// Reference a prefix (single-usage dictionary) for decompression.
 /// This is the reverse operation of ZSTD_CCtx_refPrefix(),
 /// and must use the same prefix as the one used during compression.
-/// Prefix is **only used once**. Reference is discarded at end of frame.
-/// End of frame is reached when ZSTD_decompressStream() returns 0.
+/// The prefix is **only used once**:
+/// - ZSTD_decompressDCtx() uses it for exactly one call, including all frames
+/// in concatenated input. The call consumes the prefix even if the input
+/// is empty, contains only skippable frames, or produces an error.
+/// - ZSTD_decompressStream() uses it until the first frame is completely
+/// decoded and flushed, as indicated by a return value of 0. This includes
+/// empty and skippable frames, even though they produce no output.
+/// The explicit-dictionary functions ZSTD_decompress_usingDict() and
+/// ZSTD_decompress_usingDDict() use their dictionary argument instead and
+/// do not consume the prefix configured on the DCtx.
+///
+/// ZSTD_DCtx_reset(dctx, ZSTD_reset_session_only) preserves an unused prefix
+/// if streaming decompression has not started. Once streaming has started,
+/// even with an incomplete header, a session-only reset abandons the frame
+/// and discards the prefix. After a streaming error the DCtx may be in an
+/// undefined state and must be reset before streaming can resume. Errors
+/// returned before streaming starts may leave an unused prefix installed.
+/// To unconditionally discard it, use ZSTD_reset_session_and_parameters,
+/// or ZSTD_reset_parameters when no frame is active. The latter can fail
+/// with ZSTD_error_stage_wrong during decompression.
 /// @result : 0, or an error code (which can be tested with ZSTD_isError()).
-/// Note 1 : Adding any prefix (including NULL) invalidates any previously set prefix or dictionary
+/// Note 1 : Adding any prefix (including NULL or a zero-sized prefix) invalidates
+/// any previously set prefix or dictionary,
+/// including the multiple-DDict reference table.
+/// Successfully loading or referencing another dictionary, or calling
+/// ZSTD_initDStream(), also discards the prefix.
 /// Note 2 : Prefix buffer is referenced. It **must** outlive decompression.
-/// Prefix buffer must remain unmodified up to the end of frame,
-/// reached when ZSTD_decompressStream() returns 0.
+/// It must remain unmodified until the one-shot call returns, the
+/// streaming frame completes, or the prefix is explicitly discarded.
 /// Note 3 : By default, the prefix is treated as raw content (ZSTD_dct_rawContent).
-/// Use ZSTD_CCtx_refPrefix_advanced() to alter dictMode (Experimental section)
+/// Use ZSTD_DCtx_refPrefix_advanced() to alter dictMode (Experimental section)
 /// Note 4 : Referencing a raw content prefix has almost no cpu nor memory cost.
 /// A full dictionary is more costly, as it requires building tables.
 @ffi.Native<
@@ -914,9 +1061,10 @@ external int ZSTD_findDecompressedSize(ffi.Pointer<ffi.Void> src, int srcSize);
 /// @return : - upper-bound for the decompressed size of all data in all successive frames
 /// - if an error occurred: ZSTD_CONTENTSIZE_ERROR
 ///
-/// note 1  : an error can occur if `src` contains an invalid or incorrectly formatted frame.
+/// note 1  : an error can occur if `src` contains an invalid or incorrectly formatted frame,
+/// or the bound exceeds the largest returnable value, ZSTD_CONTENTSIZE_ERROR - 1.
 /// note 2  : the upper-bound is exact when the decompressed size field is available in every ZSTD encoded frame of `src`.
-/// in this case, `ZSTD_findDecompressedSize` and `ZSTD_decompressBound` return the same value.
+/// When this exact size is representable, `ZSTD_findDecompressedSize` and `ZSTD_decompressBound` return the same value.
 /// note 3  : when the decompressed size field isn't available, the upper-bound for that frame is calculated by:
 /// upper-bound = # blocks * min(128 KB, Window_Size)
 @ffi.Native<ffi.UnsignedLongLong Function(ffi.Pointer<ffi.Void>, ffi.Size)>()
@@ -928,24 +1076,6 @@ external int ZSTD_decompressBound(ffi.Pointer<ffi.Void> src, int srcSize);
 /// or an error code (if srcSize is too small)
 @ffi.Native<ffi.Size Function(ffi.Pointer<ffi.Void>, ffi.Size)>()
 external int ZSTD_frameHeaderSize(ffi.Pointer<ffi.Void> src, int srcSize);
-
-/// ! ZSTD_getFrameHeader() :
-/// decode Frame Header into `zfhPtr`, or requires larger `srcSize`.
-/// @return : 0 => header is complete, `zfhPtr` is correctly filled,
-/// >0 => `srcSize` is too small, @return value is the wanted `srcSize` amount, `zfhPtr` is not filled,
-/// or an error code, which can be tested using ZSTD_isError()
-@ffi.Native<
-  ffi.Size Function(
-    ffi.Pointer<ZSTD_FrameHeader>,
-    ffi.Pointer<ffi.Void>,
-    ffi.Size,
-  )
->()
-external int ZSTD_getFrameHeader(
-  ffi.Pointer<ZSTD_FrameHeader> zfhPtr,
-  ffi.Pointer<ffi.Void> src,
-  int srcSize,
-);
 
 /// ! ZSTD_getFrameHeader_advanced() :
 /// same as ZSTD_getFrameHeader(),
@@ -1138,6 +1268,8 @@ external int ZSTD_compressSequences(
 /// - @litBufCapacity is the size of the underlying buffer into which literals are written, starting at address @literals.
 /// @litBufCapacity must be at least 8 bytes larger than @litSize.
 /// - @decompressedSize must be correct, and correspond to the sum of all Sequences. Any discrepancy will generate an error.
+/// - Each block must regenerate at most ZSTD_BLOCKSIZE_MAX bytes, or less with a smaller window or ZSTD_c_maxBlockSize.
+/// A larger block will generate an error.
 /// @return : final compressed size, or a ZSTD error code.
 @ffi.Native<
   ffi.Size Function(
@@ -1311,6 +1443,8 @@ external int ZSTD_estimateDStreamSize_fromFrame(
 /// ! ZSTD_estimate?DictSize() :
 /// ZSTD_estimateCDictSize() will bet that src size is relatively "small", and content is copied, like ZSTD_createCDict().
 /// ZSTD_estimateCDictSize_advanced() makes it possible to control compression parameters precisely, like ZSTD_createCDict_advanced().
+/// These estimates return an error code if dictSize is too large.
+/// Check the result with ZSTD_isError().
 /// Note : dictionaries created by reference (`ZSTD_dlm_byRef`) are logically smaller.
 @ffi.Native<ffi.Size Function(ffi.Size, ffi.Int)>()
 external int ZSTD_estimateCDictSize(int dictSize, int compressionLevel);
@@ -1357,7 +1491,10 @@ int ZSTD_estimateDDictSize(
 /// Note 3 : cParams : use ZSTD_getCParams() to convert a compression level
 /// into its associated cParams.
 /// Limitation 1 : currently not compatible with internal dictionary creation, triggered by
-/// ZSTD_CCtx_loadDictionary(), ZSTD_initCStream_usingDict() or ZSTD_initDStream_usingDict().
+/// ZSTD_CCtx_loadDictionary(), ZSTD_DCtx_loadDictionary(), ZSTD_DCtx_refPrefix(),
+/// ZSTD_initCStream_usingDict() or ZSTD_initDStream_usingDict().
+/// For one-shot decompression, ZSTD_decompress_usingDict() needs no allocation.
+/// Otherwise, use ZSTD_initStaticDDict() + ZSTD_DCtx_refDDict().
 /// Limitation 2 : static cctx currently not compatible with multi-threading.
 /// Limitation 3 : static dctx is incompatible with legacy support.
 @ffi.Native<ffi.Pointer<ZSTD_CCtx> Function(ffi.Pointer<ffi.Void>, ffi.Size)>()
@@ -1760,41 +1897,6 @@ external int ZSTD_CCtx_loadDictionary_byReference(
   int dictSize,
 );
 
-/// ! ZSTD_CCtx_loadDictionary_advanced() :
-/// Same as ZSTD_CCtx_loadDictionary(), but gives finer control over
-/// how to load the dictionary (by copy ? by reference ?)
-/// and how to interpret it (automatic ? force raw mode ? full mode only ?)
-@ffi.Native<
-  ffi.Size Function(
-    ffi.Pointer<ZSTD_CCtx>,
-    ffi.Pointer<ffi.Void>,
-    ffi.Size,
-    ffi.UnsignedInt,
-    ffi.UnsignedInt,
-  )
->(symbol: 'ZSTD_CCtx_loadDictionary_advanced')
-external int _ZSTD_CCtx_loadDictionary_advanced(
-  ffi.Pointer<ZSTD_CCtx> cctx,
-  ffi.Pointer<ffi.Void> dict,
-  int dictSize,
-  int dictLoadMethod,
-  int dictContentType,
-);
-
-int ZSTD_CCtx_loadDictionary_advanced(
-  ffi.Pointer<ZSTD_CCtx> cctx,
-  ffi.Pointer<ffi.Void> dict,
-  int dictSize,
-  ZSTD_dictLoadMethod_e dictLoadMethod,
-  ZSTD_dictContentType_e dictContentType,
-) => _ZSTD_CCtx_loadDictionary_advanced(
-  cctx,
-  dict,
-  dictSize,
-  dictLoadMethod.value,
-  dictContentType.value,
-);
-
 /// ! ZSTD_CCtx_refPrefix_advanced() :
 /// Same as ZSTD_CCtx_refPrefix(), but gives finer control over
 /// how to interpret prefix content (automatic ? force raw mode (default) ? full mode only ?)
@@ -2008,17 +2110,6 @@ int ZSTD_compressStream2_simpleArgs(
 @ffi.Native<ffi.UnsignedInt Function(ffi.Pointer<ffi.Void>, ffi.Size)>()
 external int ZSTD_isFrame(ffi.Pointer<ffi.Void> buffer, int size);
 
-/// ! ZSTD_createDDict_byReference() :
-/// Create a digested dictionary, ready to start decompression operation without startup delay.
-/// Dictionary content is referenced, and therefore stays in dictBuffer.
-/// It is important that dictBuffer outlives DDict,
-/// it must remain read accessible throughout the lifetime of DDict
-@ffi.Native<ffi.Pointer<ZSTD_DDict> Function(ffi.Pointer<ffi.Void>, ffi.Size)>()
-external ffi.Pointer<ZSTD_DDict> ZSTD_createDDict_byReference(
-  ffi.Pointer<ffi.Void> dictBuffer,
-  int dictSize,
-);
-
 /// ! ZSTD_DCtx_loadDictionary_byReference() :
 /// Same as ZSTD_DCtx_loadDictionary(),
 /// but references `dict` content instead of copying it into `dctx`.
@@ -2033,45 +2124,11 @@ external int ZSTD_DCtx_loadDictionary_byReference(
   int dictSize,
 );
 
-/// ! ZSTD_DCtx_loadDictionary_advanced() :
-/// Same as ZSTD_DCtx_loadDictionary(),
-/// but gives direct control over
-/// how to load the dictionary (by copy ? by reference ?)
-/// and how to interpret it (automatic ? force raw mode ? full mode only ?).
-@ffi.Native<
-  ffi.Size Function(
-    ffi.Pointer<ZSTD_DCtx>,
-    ffi.Pointer<ffi.Void>,
-    ffi.Size,
-    ffi.UnsignedInt,
-    ffi.UnsignedInt,
-  )
->(symbol: 'ZSTD_DCtx_loadDictionary_advanced')
-external int _ZSTD_DCtx_loadDictionary_advanced(
-  ffi.Pointer<ZSTD_DCtx> dctx,
-  ffi.Pointer<ffi.Void> dict,
-  int dictSize,
-  int dictLoadMethod,
-  int dictContentType,
-);
-
-int ZSTD_DCtx_loadDictionary_advanced(
-  ffi.Pointer<ZSTD_DCtx> dctx,
-  ffi.Pointer<ffi.Void> dict,
-  int dictSize,
-  ZSTD_dictLoadMethod_e dictLoadMethod,
-  ZSTD_dictContentType_e dictContentType,
-) => _ZSTD_DCtx_loadDictionary_advanced(
-  dctx,
-  dict,
-  dictSize,
-  dictLoadMethod.value,
-  dictContentType.value,
-);
-
 /// ! ZSTD_DCtx_refPrefix_advanced() :
 /// Same as ZSTD_DCtx_refPrefix(), but gives finer control over
-/// how to interpret prefix content (automatic ? force raw mode (default) ? full mode only ?)
+/// how to interpret prefix content (automatic ? force raw mode (default) ? full mode only ?).
+/// The prefix has the same single-use lifetime and reset behavior described
+/// by ZSTD_DCtx_refPrefix().
 @ffi.Native<
   ffi.Size Function(
     ffi.Pointer<ZSTD_DCtx>,
@@ -2466,19 +2523,6 @@ external int ZSTD_compressBegin_usingCDict(
 @ffi.Native<
   ffi.Size Function(
     ffi.Pointer<ZSTD_CCtx>,
-    ffi.Pointer<ZSTD_CCtx>,
-    ffi.UnsignedLongLong,
-  )
->()
-external int ZSTD_copyCCtx(
-  ffi.Pointer<ZSTD_CCtx> cctx,
-  ffi.Pointer<ZSTD_CCtx> preparedCCtx,
-  int pledgedSrcSize,
-);
-
-@ffi.Native<
-  ffi.Size Function(
-    ffi.Pointer<ZSTD_CCtx>,
     ffi.Pointer<ffi.Void>,
     ffi.Size,
     ffi.Pointer<ffi.Void>,
@@ -2547,6 +2591,12 @@ external int ZSTD_compressBegin_usingCDict_advanced(
 @ffi.Native<ffi.Size Function(ffi.UnsignedLongLong, ffi.UnsignedLongLong)>()
 external int ZSTD_decodingBufferSize_min(int windowSize, int frameContentSize);
 
+/// ! ZSTD_decompressBegin() :
+/// Initialize the bufferless decoder to start a new frame without a dictionary.
+/// Decompression parameters must be configured before calling this function.
+/// Call this function, ZSTD_decompressBegin_usingDict(), or ZSTD_decompressBegin_usingDDict()
+/// before the first ZSTD_decompressContinue() call for each frame, including after ZSTD_DCtx_reset().
+/// Use the dictionary-taking variants when the frame requires a dictionary.
 @ffi.Native<ffi.Size Function(ffi.Pointer<ZSTD_DCtx>)>()
 external int ZSTD_decompressBegin(ffi.Pointer<ZSTD_DCtx> dctx);
 
@@ -2570,6 +2620,11 @@ external int ZSTD_decompressBegin_usingDDict(
 @ffi.Native<ffi.Size Function(ffi.Pointer<ZSTD_DCtx>)>()
 external int ZSTD_nextSrcSizeToDecompress(ffi.Pointer<ZSTD_DCtx> dctx);
 
+/// ! ZSTD_decompressContinue() :
+/// Decode the next part of a frame initialized with ZSTD_decompressBegin()
+/// or one of its dictionary-taking variants. This function does not initialize the decoder.
+/// After finishing a frame or resetting the session, initialize the decoder again
+/// before calling this function for a new frame.
 @ffi.Native<
   ffi.Size Function(
     ffi.Pointer<ZSTD_DCtx>,
@@ -2587,13 +2642,6 @@ external int ZSTD_decompressContinue(
   int srcSize,
 );
 
-/// misc
-@ffi.Native<ffi.Void Function(ffi.Pointer<ZSTD_DCtx>, ffi.Pointer<ZSTD_DCtx>)>()
-external void ZSTD_copyDCtx(
-  ffi.Pointer<ZSTD_DCtx> dctx,
-  ffi.Pointer<ZSTD_DCtx> preparedDCtx,
-);
-
 @ffi.Native<ffi.UnsignedInt Function(ffi.Pointer<ZSTD_DCtx>)>(
   symbol: 'ZSTD_nextInputType',
 )
@@ -2601,6 +2649,18 @@ external int _ZSTD_nextInputType(ffi.Pointer<ZSTD_DCtx> dctx);
 
 ZSTD_nextInputType_e ZSTD_nextInputType(ffi.Pointer<ZSTD_DCtx> dctx) =>
     ZSTD_nextInputType_e.fromValue(_ZSTD_nextInputType(dctx));
+
+/// ! ZSTD_isDeterministicBuild() :
+/// Returns 1 if the library is built using standard compilation flags,
+/// and participates in determinism guarantees with other builds of the
+/// same version.
+/// If this function returns 0, it means the library was compiled with
+/// non-standard compilation flags that change the output of the
+/// compressor.
+/// This is mainly used for Zstd's determinism test suite, which is only
+/// run when this function returns 1.
+@ffi.Native<ffi.Int Function()>()
+external int ZSTD_isDeterministicBuild();
 
 /// =====   Raw zstd block functions  =====
 @ffi.Native<ffi.Size Function(ffi.Pointer<ZSTD_CCtx>)>()
@@ -3044,6 +3104,55 @@ enum ZSTD_ErrorCode {
     120 => ZSTD_error_maxCode,
     _ => throw ArgumentError('Unknown value for ZSTD_ErrorCode: $value'),
   };
+}
+
+enum ZSTD_FrameType_e {
+  ZSTD_frame(0),
+  ZSTD_skippableFrame(1);
+
+  final int value;
+  const ZSTD_FrameType_e(this.value);
+
+  static ZSTD_FrameType_e fromValue(int value) => switch (value) {
+    0 => ZSTD_frame,
+    1 => ZSTD_skippableFrame,
+    _ => throw ArgumentError('Unknown value for ZSTD_FrameType_e: $value'),
+  };
+}
+
+final class ZSTD_FrameHeader extends ffi.Struct {
+  /// < if == ZSTD_CONTENTSIZE_UNKNOWN, it means this field is not available. 0 means "empty"
+  @ffi.UnsignedLongLong()
+  external int frameContentSize;
+
+  /// < can be very large, up to <= frameContentSize
+  @ffi.UnsignedLongLong()
+  external int windowSize;
+
+  @ffi.UnsignedInt()
+  external int blockSizeMax;
+
+  /// < if == ZSTD_skippableFrame, frameContentSize is the size of skippable content
+  @ffi.UnsignedInt()
+  external int frameTypeAsInt;
+
+  ZSTD_FrameType_e get frameType => ZSTD_FrameType_e.fromValue(frameTypeAsInt);
+
+  @ffi.UnsignedInt()
+  external int headerSize;
+
+  /// < for ZSTD_skippableFrame, contains the skippable magic variant [0-15]
+  @ffi.UnsignedInt()
+  external int dictID;
+
+  @ffi.UnsignedInt()
+  external int checksumFlag;
+
+  @ffi.UnsignedInt()
+  external int _reserved1;
+
+  @ffi.UnsignedInt()
+  external int _reserved2;
 }
 
 final class ZSTD_CCtx_s extends ffi.Opaque {}
@@ -3597,6 +3706,46 @@ final class ZSTD_DDict_s extends ffi.Opaque {}
 
 typedef ZSTD_DDict = ZSTD_DDict_s;
 
+enum ZSTD_dictContentType_e {
+  /// < dictionary is "full" when starting with ZSTD_MAGIC_DICTIONARY, otherwise it is "rawContent"
+  ZSTD_dct_auto(0),
+
+  /// < ensures dictionary is always loaded as rawContent, even if it starts with ZSTD_MAGIC_DICTIONARY
+  ZSTD_dct_rawContent(1),
+
+  /// < refuses to load a dictionary if it does not respect Zstandard's specification, starting with ZSTD_MAGIC_DICTIONARY
+  ZSTD_dct_fullDict(2);
+
+  final int value;
+  const ZSTD_dictContentType_e(this.value);
+
+  static ZSTD_dictContentType_e fromValue(int value) => switch (value) {
+    0 => ZSTD_dct_auto,
+    1 => ZSTD_dct_rawContent,
+    2 => ZSTD_dct_fullDict,
+    _ => throw ArgumentError(
+      'Unknown value for ZSTD_dictContentType_e: $value',
+    ),
+  };
+}
+
+enum ZSTD_dictLoadMethod_e {
+  /// < Copy dictionary content internally
+  ZSTD_dlm_byCopy(0),
+
+  /// < Reference dictionary content -- the dictionary buffer must outlive its users.
+  ZSTD_dlm_byRef(1);
+
+  final int value;
+  const ZSTD_dictLoadMethod_e(this.value);
+
+  static ZSTD_dictLoadMethod_e fromValue(int value) => switch (value) {
+    0 => ZSTD_dlm_byCopy,
+    1 => ZSTD_dlm_byRef,
+    _ => throw ArgumentError('Unknown value for ZSTD_dictLoadMethod_e: $value'),
+  };
+}
+
 final class ZSTD_CCtx_params_s extends ffi.Opaque {}
 
 /// ---  Advanced types  ---
@@ -3692,46 +3841,6 @@ final class ZSTD_parameters extends ffi.Struct {
   external ZSTD_compressionParameters cParams;
 
   external ZSTD_frameParameters fParams;
-}
-
-enum ZSTD_dictContentType_e {
-  /// dictionary is "full" when starting with ZSTD_MAGIC_DICTIONARY, otherwise it is "rawContent"
-  ZSTD_dct_auto(0),
-
-  /// ensures dictionary is always loaded as rawContent, even if it starts with ZSTD_MAGIC_DICTIONARY
-  ZSTD_dct_rawContent(1),
-
-  /// refuses to load a dictionary if it does not respect Zstandard's specification, starting with ZSTD_MAGIC_DICTIONARY
-  ZSTD_dct_fullDict(2);
-
-  final int value;
-  const ZSTD_dictContentType_e(this.value);
-
-  static ZSTD_dictContentType_e fromValue(int value) => switch (value) {
-    0 => ZSTD_dct_auto,
-    1 => ZSTD_dct_rawContent,
-    2 => ZSTD_dct_fullDict,
-    _ => throw ArgumentError(
-      'Unknown value for ZSTD_dictContentType_e: $value',
-    ),
-  };
-}
-
-enum ZSTD_dictLoadMethod_e {
-  /// < Copy dictionary content internally
-  ZSTD_dlm_byCopy(0),
-
-  /// < Reference dictionary content -- the dictionary buffer must outlive its users.
-  ZSTD_dlm_byRef(1);
-
-  final int value;
-  const ZSTD_dictLoadMethod_e(this.value);
-
-  static ZSTD_dictLoadMethod_e fromValue(int value) => switch (value) {
-    0 => ZSTD_dlm_byCopy,
-    1 => ZSTD_dlm_byRef,
-    _ => throw ArgumentError('Unknown value for ZSTD_dictLoadMethod_e: $value'),
-  };
 }
 
 enum ZSTD_format_e {
@@ -3859,55 +3968,6 @@ enum ZSTD_ParamSwitch_e {
   };
 }
 
-enum ZSTD_FrameType_e {
-  ZSTD_frame(0),
-  ZSTD_skippableFrame(1);
-
-  final int value;
-  const ZSTD_FrameType_e(this.value);
-
-  static ZSTD_FrameType_e fromValue(int value) => switch (value) {
-    0 => ZSTD_frame,
-    1 => ZSTD_skippableFrame,
-    _ => throw ArgumentError('Unknown value for ZSTD_FrameType_e: $value'),
-  };
-}
-
-final class ZSTD_FrameHeader extends ffi.Struct {
-  /// if == ZSTD_CONTENTSIZE_UNKNOWN, it means this field is not available. 0 means "empty"
-  @ffi.UnsignedLongLong()
-  external int frameContentSize;
-
-  /// can be very large, up to <= frameContentSize
-  @ffi.UnsignedLongLong()
-  external int windowSize;
-
-  @ffi.UnsignedInt()
-  external int blockSizeMax;
-
-  /// if == ZSTD_skippableFrame, frameContentSize is the size of skippable content
-  @ffi.UnsignedInt()
-  external int frameTypeAsInt;
-
-  ZSTD_FrameType_e get frameType => ZSTD_FrameType_e.fromValue(frameTypeAsInt);
-
-  @ffi.UnsignedInt()
-  external int headerSize;
-
-  /// for ZSTD_skippableFrame, contains the skippable magic variant [0-15]
-  @ffi.UnsignedInt()
-  external int dictID;
-
-  @ffi.UnsignedInt()
-  external int checksumFlag;
-
-  @ffi.UnsignedInt()
-  external int _reserved1;
-
-  @ffi.UnsignedInt()
-  external int _reserved2;
-}
-
 enum ZSTD_SequenceFormat_e {
   /// ZSTD_Sequence[] has no block delimiters, just sequences
   ZSTD_sf_noBlockDelimiters(0),
@@ -3961,9 +4021,10 @@ final class POOL_ctx_s extends ffi.Opaque {}
 /// This can limit resources for applications with multiple threads where each one uses
 /// a threaded compression mode (via ZSTD_c_nbWorkers parameter).
 /// ZSTD_createThreadPool creates a new thread pool with a given number of threads.
+/// ZSTD_c_nbWorkers does not change the number of threads of such a pool.
 /// Note that the lifetime of such pool must exist while being used.
 /// ZSTD_CCtx_refThreadPool assigns a thread pool to a context (use NULL argument value
-/// to use an internal thread pool).
+/// to use an internal thread pool). The context then no longer uses its previous pool.
 /// ZSTD_freeThreadPool frees a thread pool, accepts NULL pointer.
 typedef ZSTD_threadPool = POOL_ctx_s;
 
@@ -4020,6 +4081,7 @@ typedef DartZSTD_sequenceProducer_FFunction =
 typedef ZSTD_sequenceProducer_F =
     ffi.Pointer<ffi.NativeFunction<ZSTD_sequenceProducer_FFunction>>;
 
+/// misc
 enum ZSTD_nextInputType_e {
   ZSTDnit_frameHeader(0),
   ZSTDnit_blockHeader(1),
@@ -4147,13 +4209,13 @@ final class ZDICT_legacy_params_t extends ffi.Struct {
 
 const int ZSTD_VERSION_MAJOR = 1;
 
-const int ZSTD_VERSION_MINOR = 5;
+const int ZSTD_VERSION_MINOR = 6;
 
-const int ZSTD_VERSION_RELEASE = 7;
+const int ZSTD_VERSION_RELEASE = 0;
 
-const int ZSTD_VERSION_NUMBER = 10507;
+const int ZSTD_VERSION_NUMBER = 10600;
 
-const String ZSTD_VERSION_STRING = '1.5.7';
+const String ZSTD_VERSION_STRING = '1.6.0';
 
 const int ZSTD_CLEVEL_DEFAULT = 3;
 
