@@ -13,9 +13,16 @@ void main(List<String> arguments) async {
   await build(arguments, (input, output) async {
     if (!input.config.buildCodeAssets) return;
 
+    final targetOS = input.config.code.targetOS;
+
     // MSVC cannot assemble the GNU-syntax decompression fast path, and needs
     // the export attribute spelled out for every public symbol.
-    final windows = input.config.code.targetOS == OS.windows;
+    final windows = targetOS == OS.windows;
+
+    // ELF resolves a library's calls to its own exported functions through the
+    // process-wide symbol table, where another zstd loaded earlier wins.
+    // Mixing two builds of zstd corrupts memory.
+    final elf = targetOS == OS.linux || targetOS == OS.android;
 
     final lib = _resolveLib(input.packageRoot);
 
@@ -39,6 +46,7 @@ void main(List<String> arguments) async {
         if (windows) 'ZSTD_DISABLE_ASM': '1',
         if (windows) 'ZSTD_DLL_EXPORT': '1',
       },
+      flags: [if (elf) '-Wl,-Bsymbolic'],
       std: 'c11',
     ).run(input: input, output: output);
   });

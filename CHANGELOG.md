@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4+zstd.1.5.7
+
+- fix memory corruption and "Corrupted block detected" errors on Linux when
+  the process has also loaded another copy of zstd, such as the system's
+
 ## 0.1.3+zstd.1.5.7
 
 - the build hook does nothing when the build asks for no code assets
